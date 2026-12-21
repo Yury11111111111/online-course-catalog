@@ -1,4 +1,4 @@
-export type CourseLevel = 'Начальный' | 'Средний' | 'Продвинутый';
+export type CourseLevel = "Начальный" | "Средний" | "Продвинутый";
 
 export interface Category {
   id: number;
@@ -22,7 +22,7 @@ export interface Course {
 export interface CourseFilters {
   q?: string;
   categoryId?: number;
-  level?: CourseLevel | '';
+  level?: CourseLevel | "";
 }
 
 export interface CourseInput {
