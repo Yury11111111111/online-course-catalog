@@ -1,113 +1,515 @@
+
+import { randomUUID } from "node:crypto";
 import { listCategories, listCourses } from "./db";
 import { ApiError } from "./http";
+import { createEmbeddings } from "./embeddings";
 
-// Общий бюджет на один процесс демонстрационного сервера.
-const state = globalThis as typeof globalThis & { aiRequests?: number[] };
+// Данные, которые сохраняются между запросами.
+const state = globalThis as typeof globalThis & {
+  aiRequests?: number[];
+  gigaToken?: {
+    value: string;
+    expiresAt: number;
+  };
+  gigaTokenRequest?: Promise<string>;
+  courseVectors?: {
+    signature: string;
+    vectors: Promise<number[][]>;
+  };
+};
+
+// --------------------------------------------------
+// 1. Ограничение количества запросов
+// --------------------------------------------------
+
 export function checkLimit() {
   const now = Date.now();
-  const recent = (state.aiRequests ?? []).filter(time => time > now - 60000);
-  if (recent.length >= 30)
-    throw new ApiError(429, "RATE_LIMIT", "Слишком много запросов к ИИ. Повторите через минуту.");
-  state.aiRequests = [...recent, now];
+
+  // Оставляем запросы, сделанные за последнюю минуту.
+  const requests = (state.aiRequests ?? []).filter(
+    (time) => now - time < 60000,
+  );
+
+  if (requests.length >= 30) {
+    throw new ApiError(
+      429,
+      "RATE_LIMIT",
+      "Слишком много запросов к ИИ. Повторите через минуту.",
+    );
+  }
+
+  state.aiRequests = [...requests, now];
 }
 
-const topics = [
-  /^(сайт|веб|html|css|верстк|фронтенд|frontend|javascript|react|web)/,
-  /^(данн|аналит|анализ|статист|таблиц|excel|pandas|sql)/,
-  /^(дизайн|интерфейс|макет|прототип|figma|ux|ui)/,
-  /^(реклам|маркетинг|продвиж|smm|seo|привлеч)/,
-  /^(управл|руковод|команд|менедж|scrum|agile)/,
-];
-const stop = /^(хочу|курс|науч|изучи|созда|осво|основ|для$|как$|или$|это$|что$|нул[яь]|мне$)/;
+// --------------------------------------------------
+// 2. Авторизация GigaChat
+// --------------------------------------------------
 
-// Локальное представление текста: TF-IDF с дополнительными тематическими признаками.
-function localVectors(texts: string[]) {
-  const vocabulary = new Map<string, number>();
-  const frequencies: number[] = [];
-  const documents = texts.map(text => {
-    const counts = new Map<number, number>();
-    function add(term: string) {
-      if (!vocabulary.has(term)) vocabulary.set(term, vocabulary.size);
-      const index = vocabulary.get(term)!;
-      if (!counts.has(index)) frequencies[index] = (frequencies[index] ?? 0) + 1;
-      counts.set(index, (counts.get(index) ?? 0) + 1);
-    }
-    for (const word of text.toLowerCase().replaceAll("ё", "е").match(/[a-zа-я0-9]+/g) ?? []) {
-      if (stop.test(word) || (word.length < 3 && !["ui","ux","bi","pr"].includes(word))) continue;
-      add(word.slice(0, 6));
-      const topic = topics.findIndex(pattern => pattern.test(word));
-      if (topic >= 0) add("#" + topic);
-    }
-    return counts;
-  });
-  return documents.map(counts => {
-    const vector = Array<number>(vocabulary.size).fill(0);
-    for (const [index, count] of counts)
-      vector[index] = (1 + Math.log(count)) * (1 + Math.log(texts.length / frequencies[index]));
-    return vector;
-  });
-}
+async function requestAccessToken(): Promise<string> {
+  const authKey = process.env.GIGACHAT_AUTH_KEY;
 
-function badResponse(): never {
-  throw new ApiError(502, "MODEL_RESPONSE", "Модель вернула некорректный ответ");
-}
+  if (!authKey) {
+    throw new ApiError(
+      503,
+      "MODEL_UNAVAILABLE",
+      "Не задан ключ авторизации GigaChat.",
+    );
+  }
 
-async function embeddings(url: string, input: string[]): Promise<number[][]> {
-  const signal = AbortSignal.timeout(12000);
-  const key = process.env.EMBEDDING_API_KEY;
+  const signal = AbortSignal.timeout(6000);
+
   try {
-    const response = await fetch(url, {
-      method: "POST", cache: "no-store", signal, redirect: "error",
-      headers: { "Content-Type": "application/json", ...(key && { Authorization: "Bearer " + key }) },
-      body: JSON.stringify({ model: process.env.EMBEDDING_MODEL, input }),
-    });
-    if (!response.ok) throw new Error();
-    const result = await response.json();
-    if (!Array.isArray(result?.data) || result.data.length !== input.length) badResponse();
-    const rows = result.data.sort((a: {index:number}, b: {index:number}) => a?.index - b?.index);
-    const dimension = rows[0]?.embedding?.length;
-    return rows.map((row: {index:number; embedding:number[]}, i: number) => {
-      const v = row?.embedding;
-      if (row?.index !== i || !Array.isArray(v) || !dimension || v.length !== dimension ||
-          !v.every(Number.isFinite) || !v.some(Boolean)) badResponse();
-      return v;
-    });
+    const response = await fetch(
+      "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+      {
+        method: "POST",
+        cache: "no-store",
+        signal,
+        headers: {
+          Authorization: `Basic ${authKey}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+          RqUID: randomUUID(),
+        },
+        body: new URLSearchParams({
+          scope: process.env.GIGACHAT_SCOPE || "GIGACHAT_API_PERS",
+        }),
+      },
+    );
+
+    const responseText = await response.text();
+
+    if (!response.ok) {
+      console.error("GigaChat OAuth error:", {
+        status: response.status,
+        body: responseText.slice(0, 500),
+      });
+
+      if (response.status === 429) {
+        throw new ApiError(
+          429,
+          "RATE_LIMIT",
+          "Слишком много запросов авторизации GigaChat.",
+        );
+      }
+
+      throw new ApiError(
+        503,
+        "MODEL_UNAVAILABLE",
+        "GigaChat отклонил запрос авторизации.",
+      );
+    }
+
+    let data: {
+      access_token?: unknown;
+      expires_at?: unknown;
+    };
+
+    try {
+      data = JSON.parse(responseText);
+    } catch {
+      throw new ApiError(
+        502,
+        "MODEL_RESPONSE",
+        "GigaChat вернул некорректный ответ авторизации.",
+      );
+    }
+
+    if (
+      typeof data.access_token !== "string" ||
+      typeof data.expires_at !== "number"
+    ) {
+      throw new ApiError(
+        502,
+        "MODEL_RESPONSE",
+        "GigaChat вернул некорректный токен.",
+      );
+    }
+
+    state.gigaToken = {
+      value: data.access_token,
+      expiresAt: data.expires_at,
+    };
+
+    return data.access_token;
   } catch (error) {
-    if (signal.aborted) throw new ApiError(504, "MODEL_TIMEOUT", "Модель не ответила за 12 секунд");
-    if (error instanceof ApiError) throw error;
-    if (error instanceof SyntaxError) badResponse();
-    throw new ApiError(503, "MODEL_UNAVAILABLE", "Модель недоступна. Попробуйте позже.");
+    if (error instanceof ApiError) {
+      throw error;
+    }
+
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new ApiError(
+        504,
+        "MODEL_TIMEOUT",
+        "Не удалось получить токен GigaChat вовремя.",
+      );
+    }
+
+    console.error("GigaChat OAuth connection error:", error);
+
+    throw new ApiError(
+      503,
+      "MODEL_UNAVAILABLE",
+      "Не удалось подключиться к сервису авторизации GigaChat.",
+    );
   }
 }
 
-function normalize(v: number[]) {
-  const norm = Math.sqrt(v.reduce((sum, x) => sum + x*x, 0));
-  if (!Number.isFinite(norm)) badResponse();
-  return norm ? v.map(x => x / norm) : v;
+async function getAccessToken(): Promise<string> {
+  const now = Date.now();
+  const cached = state.gigaToken;
+
+  // Используем сохранённый токен, если он ещё действителен.
+  if (cached && cached.expiresAt > now + 60000) {
+    return cached.value;
+  }
+
+  // Если получение токена уже запущено, ждём тот же запрос.
+  if (state.gigaTokenRequest) {
+    return state.gigaTokenRequest;
+  }
+
+  const request = requestAccessToken();
+
+  state.gigaTokenRequest = request;
+
+  try {
+    return await request;
+  } finally {
+    if (state.gigaTokenRequest === request) {
+      state.gigaTokenRequest = undefined;
+    }
+  }
 }
+
+// --------------------------------------------------
+// 3. Запрос к генеративной модели GigaChat
+// --------------------------------------------------
+
+async function generateText(prompt: string): Promise<string> {
+  const token = await getAccessToken();
+  const signal = AbortSignal.timeout(12000);
+
+  try {
+    const response = await fetch(
+      "https://api.giga.chat/v1/chat/completions",
+      {
+        method: "POST",
+        cache: "no-store",
+        signal,
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          model: process.env.GIGACHAT_CHAT_MODEL || "GigaChat-3-Ultra",
+          messages: [
+            {
+              role: "user",
+              content: prompt,
+            },
+          ],
+          temperature: 0.1,
+          max_tokens: 150,
+          stream: false,
+        }),
+      },
+    );
+
+    const responseText = await response.text();
+
+    if (!response.ok) {
+      console.error("GigaChat completion error:", {
+        status: response.status,
+        body: responseText.slice(0, 500),
+      });
+
+      if (response.status === 429) {
+        throw new ApiError(
+          429,
+          "RATE_LIMIT",
+          "Превышено ограничение запросов GigaChat. Попробуйте позже.",
+        );
+      }
+
+      throw new ApiError(
+        503,
+        "MODEL_UNAVAILABLE",
+        "GigaChat временно недоступен.",
+      );
+    }
+
+    let data: {
+      choices?: Array<{
+        message?: {
+          content?: unknown;
+        };
+      }>;
+    };
+
+    try {
+      data = JSON.parse(responseText);
+    } catch {
+      throw new ApiError(
+        502,
+        "MODEL_RESPONSE",
+        "Не удалось прочитать ответ GigaChat.",
+      );
+    }
+
+    const content = data.choices?.[0]?.message?.content;
+
+    if (typeof content !== "string" || !content.trim()) {
+      throw new ApiError(
+        502,
+        "MODEL_RESPONSE",
+        "GigaChat вернул пустой или некорректный ответ.",
+      );
+    }
+
+    return content.trim();
+  } catch (error) {
+    if (error instanceof ApiError) {
+      throw error;
+    }
+
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new ApiError(
+        504,
+        "MODEL_TIMEOUT",
+        "GigaChat не ответил за отведённое время.",
+      );
+    }
+
+    console.error("GigaChat completion connection error:", error);
+
+    throw new ApiError(
+      503,
+      "MODEL_UNAVAILABLE",
+      "Не удалось подключиться к GigaChat.",
+    );
+  }
+}
+
+// --------------------------------------------------
+// 4. Подготовка векторов курсов
+// --------------------------------------------------
+
+async function getCourseVectors(
+  courses: ReturnType<typeof listCourses>,
+): Promise<number[][]> {
+  const signature = JSON.stringify(
+    courses.map((course) => [
+      course.id,
+      course.title,
+      course.description,
+    ]),
+  );
+
+  // Если список курсов не изменился, используем готовые векторы.
+  if (state.courseVectors?.signature === signature) {
+    return state.courseVectors.vectors;
+  }
+
+  const vectorsPromise = createEmbeddings(
+    courses.map(
+      (course) =>
+        `passage: ${course.title}. Категория: ${course.category?.name ?? ""}. ${course.description}`,
+    ),
+  );
+
+  state.courseVectors = {
+    signature,
+    vectors: vectorsPromise,
+  };
+
+  try {
+    return await vectorsPromise;
+  } catch (error) {
+    // Не сохраняем неудачный результат в кэше.
+    if (state.courseVectors?.vectors === vectorsPromise) {
+      state.courseVectors = undefined;
+    }
+
+    throw error;
+  }
+}
+
+// --------------------------------------------------
+// 5. Семантический поиск на multilingual-e5-small
+// --------------------------------------------------
 
 export async function rank(query: string) {
+  const startedAt = Date.now();
+
+  const normalizedQuery = query.trim();
+
+  if (!normalizedQuery || normalizedQuery.length > 500) {
+    throw new ApiError(
+      400,
+      "INVALID_INPUT",
+      "Запрос должен содержать от 1 до 500 символов.",
+    );
+  }
+
   const courses = listCourses();
-  const texts = [query, ...courses.map(c => c.title + " " + c.description)];
-  const url = process.env.EMBEDDING_URL;
-  const vectors = url ? await embeddings(url, texts) : localVectors(texts);
-  const [target, ...items] = vectors.map(normalize);
-  return courses.map((course, i) => ({
-    course,
-    score: items[i].reduce((sum, x, j) => sum + x * target[j], 0),
-  })).filter(item => item.score > 0).sort((a,b) => b.score - a.score);
+
+  if (!courses.length) {
+    return [];
+  }
+
+  console.info("[AI Search] Начало поиска:", {
+    queryLength: normalizedQuery.length,
+    coursesCount: courses.length,
+  });
+
+  try {
+    const [queryVectors, courseVectors] = await Promise.all([
+      createEmbeddings([`query: ${normalizedQuery}`]),
+      getCourseVectors(courses),
+    ]);
+
+    const queryVector = queryVectors[0];
+
+    const ranked = courses
+      .map((course, index) => {
+        const courseVector = courseVectors[index];
+
+        const score = courseVector.reduce(
+          (sum, value, position) =>
+            sum + value * queryVector[position],
+          0,
+        );
+
+        return {
+          course,
+          score,
+        };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    console.info("[AI Search] Результаты поиска:", {
+      durationMs: Date.now() - startedAt,
+      resultsCount: Math.min(ranked.length, 8),
+      topResults: ranked.slice(0, 8).map((item) => ({
+        id: item.course.id,
+        title: item.course.title,
+        score: Number(item.score.toFixed(4)),
+      })),
+    });
+
+    return ranked;
+  } catch (error) {
+    console.error("[AI Search] Ошибка поиска:", {
+      durationMs: Date.now() - startedAt,
+      error,
+    });
+
+    if (error instanceof ApiError) {
+      throw error;
+    }
+
+    throw new ApiError(
+      503,
+      "MODEL_UNAVAILABLE",
+      "Модель семантического поиска временно недоступна.",
+    );
+  }
 }
 
-// Взвешенное голосование пяти ближайших курсов.
+// --------------------------------------------------
+// 6. Автоматическая классификация
+// --------------------------------------------------
+
 export async function classify(text: string) {
-  const neighbors = (await rank(text)).slice(0, 5);
-  const votes = new Map<number, number>();
-  for (const { course, score } of neighbors) {
-    const id = course.category_id;
-    votes.set(id, (votes.get(id) ?? 0) + score ** 2);
+  const normalizedText = text.trim();
+
+  if (!normalizedText || normalizedText.length > 5000) {
+    throw new ApiError(
+      400,
+      "INVALID_INPUT",
+      "Описание курса должно содержать от 1 до 5000 символов.",
+    );
   }
-  const winner = [...votes].sort((a,b) => b[1] - a[1])[0];
-  const category = listCategories().find(c => c.id === winner?.[0]);
-  if (!category) throw new ApiError(422, "NO_MATCH", "Уточните описание или выберите категорию вручную");
-  return { category_id: category.id, category: category.name };
+
+  const categories = listCategories();
+
+  if (!categories.length) {
+    throw new ApiError(
+      503,
+      "MODEL_UNAVAILABLE",
+      "Список категорий недоступен.",
+    );
+  }
+
+  const categoryList = categories.map((category) => ({
+    id: category.id,
+    name: category.name,
+  }));
+
+  const prompt = `
+Ты — система автоматической классификации онлайн-курсов.
+
+Определи наиболее подходящую категорию для курса.
+Используй только одну категорию из предложенного списка.
+
+Доступные категории:
+${JSON.stringify(categoryList)}
+
+Описание курса:
+${normalizedText}
+
+Верни только JSON следующего формата:
+{"category_id": 1}
+
+В поле category_id укажи ID выбранной категории.
+Не добавляй пояснений и дополнительного текста.
+`;
+
+  const answer = await generateText(prompt);
+
+  // Извлекаем JSON, даже если модель добавила Markdown.
+  const jsonMatch = answer.match(/\{[\s\S]*\}/);
+
+  if (!jsonMatch) {
+    throw new ApiError(
+      502,
+      "MODEL_RESPONSE",
+      "Не удалось распознать ответ классификатора.",
+    );
+  }
+
+  let result: {
+    category_id?: unknown;
+  };
+
+  try {
+    result = JSON.parse(jsonMatch[0]);
+  } catch {
+    throw new ApiError(
+      502,
+      "MODEL_RESPONSE",
+      "GigaChat вернул некорректный JSON.",
+    );
+  }
+
+  const categoryId = Number(result.category_id);
+
+  const category = categories.find(
+    (item) => item.id === categoryId,
+  );
+
+  if (!category) {
+    throw new ApiError(
+      502,
+      "MODEL_RESPONSE",
+      "GigaChat выбрал неизвестную категорию.",
+    );
+  }
+
+  return {
+    category_id: category.id,
+    category: category.name,
+  };
 }
