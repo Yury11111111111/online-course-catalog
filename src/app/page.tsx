@@ -1,7 +1,6 @@
 import { CatalogView } from "@/app/catalog-view";
 import { getCategories, getCourses } from "@/lib/api";
 
-// Каталог рендерится на сервере: пользователь получает HTML со списком курсов сразу.
 export const dynamic = "force-dynamic";
 
 export default async function CatalogPage() {

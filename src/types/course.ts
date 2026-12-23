@@ -37,8 +37,6 @@ export interface CourseInput {
 }
 
 export interface ApiError {
-  error: {
-    code: string;
-    message: string;
-  };
+  code: string;
+  message: string;
 }
