@@ -32,7 +32,7 @@ export interface CourseInput {
   level: CourseLevel;
   duration: string;
   provider: string;
-  url?: string;
+  url?: string | null;
   price?: number | null;
 }
 

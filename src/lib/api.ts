@@ -8,7 +8,7 @@ import type {
 } from "@/types/course";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL?.replace(/\/$/, "") ?? "";
-const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK_DATA !== "false";
+const USE_MOCK = process.env.NEXT_PUBLIC_USE_MOCK_DATA === "true";
 const MOCK_STORAGE_KEY = "course-atlas-courses-v1";
 
 function readMockCourses(): Course[] {
